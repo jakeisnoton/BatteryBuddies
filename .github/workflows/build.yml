@@ -1,0 +1,253 @@
+name: Build APK
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.7 }
+      - name: Create project files
+        run: |
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "BatteryBuddies"
+          include(":app")
+          EOF
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.batterybuddies"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.batterybuddies"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("com.airbnb.android:lottie:6.4.0")
+          }
+          EOF
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application android:label="Battery Buddies" android:theme="@android:style/Theme.Material.Light.DarkActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".BatteryOverlayService" android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Shows an animated battery indicator over other apps" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p $(dirname app/src/main/java/com/example/batterybuddies/MainActivity.kt)
+          cat > app/src/main/java/com/example/batterybuddies/MainActivity.kt <<'EOF'
+          package com.example.batterybuddies
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(48, 48, 48, 48)
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "Battery Buddies"; textSize = 26f; gravity = Gravity.CENTER
+                  })
+                  root.addView(Button(this).apply {
+                      text = "1. Allow display over other apps"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:$packageName")))
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "2. Start animated battery"
+                      setOnClickListener {
+                          if (Build.VERSION.SDK_INT >= 33) {
+                              requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                          }
+                          if (Settings.canDrawOverlays(this@MainActivity)) {
+                              startForegroundService(Intent(this@MainActivity, BatteryOverlayService::class.java))
+                          }
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Stop"
+                      setOnClickListener { stopService(Intent(this@MainActivity, BatteryOverlayService::class.java)) }
+                  })
+                  setContentView(root)
+              }
+          }
+          EOF
+          mkdir -p $(dirname app/src/main/java/com/example/batterybuddies/BatteryOverlayService.kt)
+          cat > app/src/main/java/com/example/batterybuddies/BatteryOverlayService.kt <<'EOF'
+          package com.example.batterybuddies
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.os.BatteryManager
+          import android.os.IBinder
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import com.airbnb.lottie.LottieAnimationView
+          import com.airbnb.lottie.LottieDrawable
+
+          class BatteryOverlayService : Service() {
+              private lateinit var wm: WindowManager
+              private lateinit var overlay: LinearLayout
+              private lateinit var fill: View
+              private lateinit var label: TextView
+              private val dp by lazy { resources.displayMetrics.density }
+
+              private val receiver = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context, i: Intent) {
+                      val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0)
+                      val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                      update(level * 100 / scale)
+                  }
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  startAsForeground()
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  buildOverlay()
+                  registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+              }
+
+              private fun buildOverlay() {
+                  val w = (64 * dp).toInt(); val h = (26 * dp).toInt()
+                  // Battery shell + fill + percent text
+                  val shell = FrameLayout(this).apply {
+                      setBackgroundColor(Color.parseColor("#33000000"))
+                      layoutParams = LinearLayout.LayoutParams(w, h)
+                  }
+                  fill = View(this).apply { setBackgroundColor(Color.parseColor("#4CAF50")) }
+                  label = TextView(this).apply {
+                      gravity = Gravity.CENTER; setTextColor(Color.BLACK); textSize = 12f
+                  }
+                  shell.addView(fill, FrameLayout.LayoutParams(0, h))
+                  shell.addView(label, FrameLayout.LayoutParams(w, h))
+
+                  // Looping Lottie character hanging below the battery
+                  val buddy = LottieAnimationView(this).apply {
+                      setAnimation(R.raw.tree)
+                      repeatCount = LottieDrawable.INFINITE
+                      playAnimation()
+                      layoutParams = LinearLayout.LayoutParams((56 * dp).toInt(), (56 * dp).toInt())
+                  }
+                  overlay = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      addView(shell); addView(buddy)
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.END
+                      x = (24 * dp).toInt(); y = (8 * dp).toInt()
+                  }
+                  wm.addView(overlay, lp)
+              }
+
+              private fun update(pct: Int) {
+                  label.text = "$pct%"
+                  fill.layoutParams = (fill.layoutParams as FrameLayout.LayoutParams).apply {
+                      width = (64 * dp * pct / 100).toInt()
+                  }
+                  fill.setBackgroundColor(Color.parseColor(if (pct <= 20) "#E53935" else "#4CAF50"))
+              }
+
+              private fun startAsForeground() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("bb", "Battery Buddies", NotificationManager.IMPORTANCE_MIN))
+                  val n = Notification.Builder(this, "bb")
+                      .setContentTitle("Battery Buddies is running")
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_charging).build()
+                  startForeground(1, n)
+              }
+
+              override fun onDestroy() {
+                  unregisterReceiver(receiver)
+                  wm.removeView(overlay)
+                  super.onDestroy()
+              }
+
+              override fun onBind(i: Intent?): IBinder? = null
+          }
+          EOF
+          mkdir -p $(dirname app/src/main/res/raw/tree.json)
+          cat > app/src/main/res/raw/tree.json <<'EOF'
+          {"v":"5.7.0","fr":30,"ip":0,"op":60,"w":100,"h":100,"nm":"waving tree","ddd":0,"assets":[],"layers":[
+          {"ddd":0,"ind":1,"ty":4,"nm":"trunk","sr":1,"ks":{"o":{"a":0,"k":100},"r":{"a":0,"k":0},"p":{"a":0,"k":[50,95,0]},"a":{"a":0,"k":[0,0,0]},"s":{"a":0,"k":[100,100,100]}},"ao":0,"shapes":[{"ty":"gr","it":[{"ty":"rc","d":1,"s":{"a":0,"k":[10,18]},"p":{"a":0,"k":[0,-9]},"r":{"a":0,"k":0}},{"ty":"fl","c":{"a":0,"k":[0.45,0.3,0.15,1]},"o":{"a":0,"k":100}},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}]}],"ip":0,"op":60,"st":0},
+          {"ddd":0,"ind":2,"ty":4,"nm":"leaves","sr":1,"ks":{"o":{"a":0,"k":100},"r":{"a":1,"k":[{"t":0,"s":[-6],"i":{"x":[0.5],"y":[1]},"o":{"x":[0.5],"y":[0]}},{"t":30,"s":[6],"i":{"x":[0.5],"y":[1]},"o":{"x":[0.5],"y":[0]}},{"t":60,"s":[-6]}]},"p":{"a":0,"k":[50,80,0]},"a":{"a":0,"k":[0,0,0]},"s":{"a":0,"k":[100,100,100]}},"ao":0,"shapes":[{"ty":"gr","it":[{"ty":"sh","ks":{"a":0,"k":{"i":[[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0]],"v":[[-28,0],[28,0],[0,-70]],"c":true}}},{"ty":"fl","c":{"a":0,"k":[0.2,0.68,0.3,1]},"o":{"a":0,"k":100}},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}]}],"ip":0,"op":60,"st":0}
+          ]}
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BatteryBuddies-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
